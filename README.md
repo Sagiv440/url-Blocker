@@ -173,10 +173,16 @@ The same source builds on Windows too, using `netsh` for DNS redirection instead
 
 ### Build
 
+Double-click **`build.bat`**. It configures and builds the project automatically, and if a leftover `build/` folder from a different Visual Studio version causes CMake to fail, it wipes it and retries once on its own.
+
+Prefer the command line? Same thing, manually:
+
 ```powershell
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release
 ```
+
+If that fails with "could not find any instance of Visual Studio", the `build/` folder was configured against a Visual Studio version that's no longer installed — delete the `build` folder and re-run the two commands above.
 
 The binary is created at `build\Release\url-block.exe`.
 
@@ -197,16 +203,20 @@ Windows services must speak a specific control protocol that a plain console app
 #### Step 1 — Install NSSM
 
 ```powershell
-choco install nssm -y
+winget install --id NSSM.NSSM -e --source winget
 ```
+
+If you use Chocolatey instead: `choco install nssm -y`. Either way, close and reopen your PowerShell window afterward so it picks up the updated `PATH` and `nssm` is recognized as a command.
 
 #### Step 2 — Copy files to a permanent location
 
 ```powershell
-mkdir "C:\Program Files\url-block"
+mkdir "C:\Program Files\url-block\logs"
 copy build\Release\url-block.exe "C:\Program Files\url-block\"
 copy blocklist.txt "C:\Program Files\url-block\"
 ```
+
+(`mkdir` with a nested path creates both `url-block` and `url-block\logs` in one go — NSSM doesn't create the log directory for you, so it must exist before you start the service.)
 
 #### Step 3 — Register the service
 

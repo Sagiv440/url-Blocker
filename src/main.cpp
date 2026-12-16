@@ -398,12 +398,27 @@ int main(int argc, char* argv[]) {
     DnsProxy proxy(port, upstream, blocklist, stats);
     std::thread proxy_thread([&proxy] { proxy.run(); });
 
+    // Windows: adapters that connect or reset after startup need redirecting too.
+    auto last_refresh = std::chrono::steady_clock::now();
+    const auto refresh_redirect = [&] {
+#ifdef _WIN32
+        const auto now = std::chrono::steady_clock::now();
+        if (now - last_refresh < std::chrono::seconds(3)) return;
+        ipt.refresh();
+        last_refresh = std::chrono::steady_clock::now();
+#else
+        (void)last_refresh; // iptables rules apply to every interface
+#endif
+    };
+
     if (daemon_mode) {
         // No TUI: an unattended service/systemd redraw loop would just spam
         // stdout/journal with ANSI frames nobody reads. Idle until signaled.
         fprintf(stderr, "url-block running in daemon mode (no TUI). %zu domains loaded.\n", bl_sz);
-        while (g_running)
+        while (g_running) {
+            refresh_redirect();
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        }
     } else {
         // ── TUI loop ──────────────────────────────────────────────────────
         Tui tui;
@@ -429,6 +444,8 @@ int main(int argc, char* argv[]) {
                 }
                 default: break;
             }
+
+            refresh_redirect();
 
             // Redraw at ~5 Hz
             const auto now = Clock::now();

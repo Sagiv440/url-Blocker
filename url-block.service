@@ -4,8 +4,8 @@ After=network.target
 
 [Service]
 Type=simple
-ExecStart=<location/to/url-block> \
-    -b <location/to/blocklist.txt> \
+ExecStart=/opt/url-block/url-block \
+    -b /opt/url-block/blocklist.txt \
     -u 8.8.8.8:53 \
     -p 15353 \
     -d

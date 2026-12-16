@@ -259,7 +259,6 @@ static void draw(Tui& tui, const StatsSnapshot& snap,
         tui.emit(ansi::RESET);
         tui.emit("  [c] Clear stats");
         tui.emit("  [r] Reload blocklist");
-        tui.emit("  [↑↓] Scroll");
         tui.clear_eol();
     }
 
@@ -269,18 +268,22 @@ static void draw(Tui& tui, const StatsSnapshot& snap,
 // ─── Entry point ─────────────────────────────────────────────────────────────
 
 static void print_usage(const char* prog) {
-    fprintf(stdout,
-        "Usage: %s [options]\n"
+#ifdef _WIN32
+    const char* default_port = "53";
+    const char* details =
+        "Must be run as Administrator.\n"
         "\n"
-        "Options:\n"
-        "  -b FILE    Blocklist file           (default: blocklist.txt)\n"
-        "  -u ADDR    Upstream DNS server      (default: 8.8.8.8:53)\n"
-        "  -p PORT    Local proxy port         (default: 15353)\n"
-        "  -d         Daemon/service mode: no TUI (use when run unattended,\n"
-        "             e.g. under systemd or a Windows service — otherwise the\n"
-        "             live redraw fills stdout/journal logs pointlessly)\n"
-        "  -h         Show this help\n"
-        "\n"
+        "How it works:\n"
+        "  1. Points the DNS servers of all connected network adapters at the\n"
+        "     local proxy (127.0.0.1 and ::1), and keeps checking for adapters\n"
+        "     that connect later. Keep PORT at 53: Windows always sends DNS there.\n"
+        "  2. The proxy checks each query against the blocklist.\n"
+        "     Blocked domains get an NXDOMAIN response; others are forwarded\n"
+        "     to the upstream DNS server.\n"
+        "  3. Adapters are set back to automatic (DHCP) DNS on exit.\n";
+#else
+    const char* default_port = "15353";
+    const char* details =
         "Must be run as root (sudo ./url-block).\n"
         "\n"
         "How it works:\n"
@@ -289,8 +292,22 @@ static void print_usage(const char* prog) {
         "  2. The proxy checks each query against the blocklist.\n"
         "     Blocked domains get an NXDOMAIN response; others are forwarded\n"
         "     to the upstream DNS server.\n"
-        "  3. iptables rules are automatically removed on exit.\n",
-        prog);
+        "  3. iptables rules are automatically removed on exit.\n";
+#endif
+    fprintf(stdout,
+        "Usage: %s [options]\n"
+        "\n"
+        "Options:\n"
+        "  -b FILE    Blocklist file           (default: blocklist.txt)\n"
+        "  -u ADDR    Upstream DNS server      (default: 8.8.8.8:53)\n"
+        "  -p PORT    Local proxy port         (default: %s)\n"
+        "  -d         Daemon/service mode: no TUI (use when run unattended,\n"
+        "             e.g. under systemd or a Windows service — otherwise the\n"
+        "             live redraw fills stdout/journal logs pointlessly)\n"
+        "  -h         Show this help\n"
+        "\n"
+        "%s",
+        prog, default_port, details);
 }
 
 int main(int argc, char* argv[]) {

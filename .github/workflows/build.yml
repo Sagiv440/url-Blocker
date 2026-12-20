@@ -1,0 +1,150 @@
+name: Build
+
+on:
+  push:
+    branches: [master]
+    tags: ['v*.*.*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Tag v1.2.3 builds version 1.2.3; anything else is a test build
+  VERSION_TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'v0.0.0' }}
+
+jobs:
+  linux:
+    runs-on: ubuntu-22.04 # older release, so the package also runs on newer ones
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build package
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DURLBLOCK_VERSION="${VERSION_TAG#v}"
+          cmake --build build -j"$(nproc)"
+          (cd build && cpack)
+      - name: Install and test
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dnsutils ./build/url-block_*_amd64.deb
+          sleep 3
+          systemctl is-active url-block
+          dig +tries=1 doubleclick.net | tee blocked.txt
+          grep -q NXDOMAIN blocked.txt
+          dig +short github.com | grep .
+          echo "example.org" | sudo tee -a /etc/url-block/blocklist.txt
+          sleep 5
+          dig +tries=1 example.org @8.8.8.8 | grep NXDOMAIN
+          sudo apt-get remove -y url-block
+          dig +short doubleclick.net | grep .
+          if sudo iptables -t nat -S | grep 15353; then echo "redirect rules left behind"; exit 1; fi
+      - if: failure()
+        run: sudo journalctl -u url-block --no-pager || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: build/*.deb
+          if-no-files-found: error
+
+  linux-portable:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build download
+        run: |
+          # Alpine's musl gives a static program that runs on any distribution
+          docker run --rm -v "$PWD:/src" -w /src alpine:3.20 sh -euc "
+            apk add --no-cache build-base cmake linux-headers
+            cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DURLBLOCK_STATIC=ON -DURLBLOCK_VERSION=${VERSION_TAG#v}
+            cmake --build build
+            strip build/url-block"
+          if readelf -d build/url-block | grep NEEDED; then echo "not static"; exit 1; fi
+          dir=url-block-linux-x64
+          mkdir "$dir"
+          install -m 755 build/url-block packaging/linux/install.sh "$dir"
+          install -m 644 blocklist.txt packaging/url-block.conf url-block.service README.md "$dir"
+          tar --owner=0 --group=0 -czf "$dir.tar.gz" "$dir"
+      - name: Test on Ubuntu
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dnsutils iptables
+          sudo bash .github/test-portable.sh url-block-linux-x64
+      - name: Test on Fedora and Arch
+        run: |
+          test_on() { # name, base image, command that installs what the test needs
+            printf 'FROM %s\nRUN %s\nCMD ["/usr/lib/systemd/systemd"]\n' "$2" "$3" | docker build -t "test-$1" -
+            docker run -d --name "$1" --privileged --cgroupns=private --tmpfs /run --tmpfs /tmp \
+              -v "$PWD:/src:ro" "test-$1"
+            sleep 5
+            docker exec "$1" systemctl is-system-running --wait || true # "degraded" is normal here
+            docker exec "$1" bash /src/.github/test-portable.sh /src/url-block-linux-x64
+          }
+          test_on fedora fedora:latest 'dnf install -y systemd iptables-nft bind-utils'
+          test_on arch archlinux:latest 'pacman -Syu --noconfirm --needed systemd iptables bind'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-portable
+          path: url-block-linux-x64.tar.gz
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build installer
+        run: |
+          $version = $env:VERSION_TAG.TrimStart('v')
+          cmake -S . -B build -A x64 "-DURLBLOCK_VERSION=$version"
+          if ($LASTEXITCODE) { exit 1 }
+          cmake --build build --config Release
+          if ($LASTEXITCODE) { exit 1 }
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          & $iscc "/DAppVersion=$version" packaging\windows\url-block.iss
+          if ($LASTEXITCODE) { exit 1 }
+      - name: Install and test
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Test-Blocked($name) {
+            try { Resolve-DnsName $name -Type A -DnsOnly -ErrorAction Stop | Out-Null; return $false }
+            catch { return $_.Exception.Message -match 'does not exist' }
+          }
+          Start-Process build\url-block-setup.exe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait
+          Start-Sleep 5
+          if ((Get-Service url-block).Status -ne 'Running') { throw 'service is not running' }
+          if (-not (Test-Blocked doubleclick.net)) { throw 'doubleclick.net is not blocked' }
+          Resolve-DnsName github.com -Type A -DnsOnly | Out-Null
+          Add-Content "$env:ProgramData\url-block\blocklist.txt" "`nexample.org"
+          Start-Sleep 6
+          Clear-DnsClientCache
+          if (-not (Test-Blocked example.org)) { throw 'blocklist edit was not applied' }
+          Start-Process "$env:ProgramFiles\url-block\unins000.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait
+          Start-Sleep 5
+          if (Get-Service url-block -ErrorAction SilentlyContinue) { throw 'service was not removed' }
+          if ((Get-DnsClientServerAddress).ServerAddresses -contains '127.0.0.1') { throw 'DNS was not restored' }
+      - if: failure()
+        run: Get-Content "$env:ProgramData\url-block\url-block.log" -ErrorAction SilentlyContinue
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: build/url-block-setup.exe
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: [linux, linux-portable, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$VERSION_TAG" dist/* --repo "$GITHUB_REPOSITORY" --draft --generate-notes

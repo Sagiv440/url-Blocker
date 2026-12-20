@@ -4,11 +4,7 @@ After=network.target
 
 [Service]
 Type=simple
-ExecStart=/opt/url-block/url-block \
-    -b /opt/url-block/blocklist.txt \
-    -u 8.8.8.8:53 \
-    -p 15353 \
-    -d
+ExecStart=/usr/bin/url-block -d -b /etc/url-block/blocklist.txt -c /etc/url-block/url-block.conf
 Restart=on-failure
 RestartSec=5
 

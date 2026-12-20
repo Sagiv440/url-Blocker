@@ -1,0 +1,5 @@
+# These are read on Linux, where CRLF line endings break them
+*.service text eol=lf
+packaging/linux/* text eol=lf
+packaging/url-block.conf text eol=lf
+*.sh text eol=lf

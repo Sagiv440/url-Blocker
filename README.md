@@ -21,13 +21,76 @@ Blocking works at the DNS layer — any app that uses standard DNS resolution is
 - Browsers using "secure DNS" (DNS over HTTPS) — turn it off in the browser's privacy settings
 - Many VPNs, which use their own DNS servers
 
-This section and the next few cover Linux. For Windows, see [Running on Windows](#running-on-windows).
+---
+
+## Install
+
+Download the file for your system from the [Releases page](https://github.com/Sagiv440/url-Blocker/releases). Blocking starts right after installing and on every boot.
+
+### Windows 10 / 11
+
+Run `url-block-setup.exe`. The installer isn't signed, so Windows may show "Windows protected your PC": choose **More info**, then **Run anyway**.
+
+The Start menu then has:
+
+- **Edit blocklist**: opens the list in Notepad. Changes apply a few seconds after you save.
+- **Live monitor**: shows lookups as they happen. Press `q` to close it.
+
+To remove url-block, use **Settings → Apps**. This sets DNS back to automatic. Your blocklist and settings stay in `C:\ProgramData\url-block`.
+
+### Linux: Ubuntu, Debian, Mint
+
+```bash
+sudo apt install ./url-block_*_amd64.deb
+```
+
+To remove it: `sudo apt remove url-block`.
+
+### Linux: Fedora, Arch, openSUSE and others
+
+`url-block-linux-x64.tar.gz` works on most distributions that use systemd. It needs `iptables`; the installer tells you if it's missing.
+
+```bash
+tar xf url-block-linux-x64.tar.gz
+cd url-block-linux-x64
+sudo ./install.sh
+```
+
+To update, do the same with the newer download; your blocklist and settings are kept. To remove it: `sudo ./install.sh --uninstall`.
+
+This does not cover systems without systemd (Alpine, Void), NixOS, or systems with a read-only `/usr` (Fedora Silverblue, SteamOS).
+
+### Linux notes
+
+Both Linux downloads are for 64-bit Intel/AMD. For other processors, such as a Raspberry Pi, [build from source](#build).
+
+If you set up url-block by hand with an older version, remove that service before installing:
+
+```bash
+sudo systemctl disable --now url-block
+sudo rm /etc/systemd/system/url-block.service
+```
+
+### After installing
+
+Restart your browser, since it can keep old connections open. Then try a site from the blocklist.
+
+| | Windows | Linux |
+|---|---|---|
+| Blocklist | `C:\ProgramData\url-block\blocklist.txt` | `/etc/url-block/blocklist.txt` |
+| Settings | `C:\ProgramData\url-block\url-block.conf` | `/etc/url-block/url-block.conf` |
+
+Blocklist changes apply by themselves. The settings file holds the upstream DNS server; after changing it, restart the service (`Restart-Service url-block` in an Administrator PowerShell, or `sudo systemctl restart url-block`).
 
 ---
 
+# Building and running from source
+
+The sections below cover Linux. For Windows, see [Running on Windows](#running-on-windows).
+
 ## Requirements
 
-- Linux (tested on Ubuntu / Linux Mint)
+- Linux with systemd, if you want to run it as a service
 - `g++` with C++17 support
 - `cmake`
 - `iptables`
@@ -35,7 +98,10 @@ This section and the next few cover Linux. For Windows, see [Running on Windows]
 Install dependencies:
 
 ```bash
-sudo apt install build-essential cmake iptables
+sudo apt install build-essential cmake iptables        # Ubuntu, Debian, Mint
+sudo dnf install gcc-c++ cmake iptables-nft            # Fedora
+sudo pacman -S --needed base-devel cmake iptables      # Arch
+sudo zypper install gcc-c++ cmake iptables             # openSUSE
 ```
 
 ---
@@ -73,9 +139,11 @@ sudo ./build/url-block -b blocklist.txt -u 8.8.8.8:53 -p 15353
 |------|---------|-------------|
 | `-b FILE` | `blocklist.txt` | Path to blocklist file |
 | `-u ADDR` | `8.8.8.8:53` | Upstream DNS server |
+| `-c FILE` | | Settings file; reads `upstream = ADDR` (`-u` takes priority) |
 | `-p PORT` | `15353` (Windows: `53`) | Local proxy port |
 | `-d` | off | Run without the TUI, for background services |
 | `-h` | | Show help |
+| `--version` | | Show the version |
 
 **Keyboard shortcuts in the TUI:**
 
@@ -83,7 +151,7 @@ sudo ./build/url-block -b blocklist.txt -u 8.8.8.8:53 -p 15353
 |-----|--------|
 | `q` | Quit |
 | `c` | Clear stats |
-| `r` | Reload blocklist (without restarting) |
+| `r` | Reload the blocklist now (changes are also picked up automatically) |
 
 ---
 
@@ -109,39 +177,14 @@ A default `blocklist.txt` is included with ad networks, trackers, social media p
 
 ## Run as a background service (start on boot)
 
-This installs url-block as a systemd service so it runs automatically on every boot.
-
-### Step 1 — Copy files to /opt/url-block
-
 ```bash
-sudo mkdir -p /opt/url-block
-sudo cp build/url-block /opt/url-block/
-sudo cp blocklist.txt /opt/url-block/
-```
-
-### Step 2 — Install the service
-
-`url-block.service` expects the files in `/opt/url-block`. If you put them somewhere else, or want a different upstream DNS server, edit its `ExecStart` lines first.
-
-```bash
-sudo cp url-block.service /etc/systemd/system/
+sudo cmake --install build --prefix /usr
 sudo systemctl daemon-reload
+sudo systemctl enable --now url-block
+sudo systemctl status url-block     # should say: active (running)
 ```
 
-### Step 3 — Enable and start
-
-```bash
-sudo systemctl enable url-block   # start on boot
-sudo systemctl start url-block    # start now
-```
-
-### Step 4 — Verify it's running
-
-```bash
-sudo systemctl status url-block
-```
-
-You should see `Active: active (running)`.
+This installs the program, the systemd service, and the files in `/etc/url-block`. Running it again overwrites your blocklist with the default one, so back it up first.
 
 ---
 
@@ -160,7 +203,7 @@ The TUI is only available when running interactively. To use it:
 
 ```bash
 sudo systemctl stop url-block       # stop the background service
-sudo /opt/url-block/url-block -b /opt/url-block/blocklist.txt   # run with TUI
+sudo "$(command -v url-block)" -b /etc/url-block/blocklist.txt -c /etc/url-block/url-block.conf   # run with TUI
 # Press q to exit, then restart the service:
 sudo systemctl start url-block
 ```
@@ -171,9 +214,7 @@ Always pass the full blocklist path with `-b`. Without it, url-block looks for `
 
 ## Updating the blocklist
 
-Edit `/opt/url-block/blocklist.txt` and either:
-- Restart the service: `sudo systemctl restart url-block`
-- Or if running interactively, press `r` to reload without restarting
+Edit `/etc/url-block/blocklist.txt`. Changes apply within a few seconds, with no restart.
 
 ---
 
@@ -217,100 +258,55 @@ Same flags as Linux, except the default port is `53` — Windows points DNS stra
 
 ### Run as a background service
 
-Windows services must speak a specific control protocol that a plain console app doesn't implement, so this uses [NSSM](https://nssm.cc/) to wrap `url-block.exe` as a real service. All commands below need an elevated (Administrator) PowerShell.
-
-#### Step 1 — Install NSSM
+url-block can register itself as a Windows service. In an elevated (Administrator) PowerShell:
 
 ```powershell
-winget install --id NSSM.NSSM -e --source winget
-```
-
-If you use Chocolatey instead: `choco install nssm -y`. Either way, close and reopen your PowerShell window afterward so it picks up the updated `PATH` and `nssm` is recognized as a command.
-
-#### Step 2 — Copy files to a permanent location
-
-```powershell
-mkdir "C:\Program Files\url-block\logs"
+mkdir "C:\Program Files\url-block"
 copy build\Release\url-block.exe "C:\Program Files\url-block\"
 copy blocklist.txt "C:\Program Files\url-block\"
+& "C:\Program Files\url-block\url-block.exe" --install
 ```
 
-(`mkdir` with a nested path creates both `url-block` and `url-block\logs` in one go — NSSM doesn't create the log directory for you, so it must exist before you start the service.)
+| Command | Action |
+|---------|--------|
+| `--install` | Install or update the service and start it. Add `-b`, `-c` or `-u` to set its options |
+| `--uninstall` | Stop and remove the service, and restore DNS |
+| `--monitor` | Pause the service and show the live TUI until you press `q` |
+| `--edit` | Open the blocklist in Notepad as Administrator |
 
-#### Step 3 — Register the service
+Without `-b`, these use `blocklist.txt` next to the program. If url-block was set up with NSSM before, `--install` converts that service. Pass your old options again, because NSSM's are not carried over.
 
-```powershell
-nssm install url-block "C:\Program Files\url-block\url-block.exe"
-nssm set url-block AppDirectory "C:\Program Files\url-block"
-nssm set url-block AppParameters "-d"
-nssm set url-block DisplayName "url-block DNS Firewall"
-nssm set url-block AppStdout "C:\Program Files\url-block\logs\stdout.log"
-nssm set url-block AppStderr "C:\Program Files\url-block\logs\stderr.log"
-nssm set url-block AppStopMethodConsole 5000
-```
-
-The `-d` flag is required — it skips the TUI, which would otherwise fill the log files with raw ANSI redraw output since a service has no visible desktop to draw on (services run in a separate, non-interactive session).
-
-To use a different upstream DNS server, add it here, for example `"-d -u 1.1.1.1"`.
-
-#### Step 4 — Start it
+Check that it is running and blocking:
 
 ```powershell
-Start-Service url-block
-```
-
-#### Step 5 — Verify it's running
-
-```powershell
-Get-Service url-block
-```
-
-You should see `Status: Running`. That only shows the program is running, so also check that it is blocking:
-
-```powershell
+Get-Service url-block               # Status: Running
 Get-DnsClientServerAddress          # connected adapters should show 127.0.0.1
 Resolve-DnsName doubleclick.net     # should fail: "DNS name does not exist"
 ```
 
-### Managing the service
+Messages from the service are in `url-block.log`, next to the blocklist. To update the program, run `Stop-Service url-block`, copy the new `.exe`, then `Start-Service url-block`.
+
+### Build the installer
+
+With [Inno Setup 6.3 or newer](https://jrsoftware.org/isinfo.php) installed:
 
 ```powershell
-Stop-Service url-block                            # stop
-Start-Service url-block                           # start
-Set-Service url-block -StartupType Automatic       # start on boot
-Set-Service url-block -StartupType Manual          # don't start on boot
-nssm edit url-block                                # GUI editor for settings
-```
-
-### Viewing activity while the service is running
-
-Like the Linux TUI, the live view only renders when run interactively. To check on it:
-
-```powershell
-Stop-Service url-block
-& "C:\Program Files\url-block\url-block.exe" -b "C:\Program Files\url-block\blocklist.txt"   # run elevated, with TUI
-# Press q to exit, then:
-Start-Service url-block
-```
-
-As on Linux, pass the full blocklist path with `-b`, or nothing is blocked when you run it from another folder.
-
-### Updating the blocklist
-
-Edit `C:\Program Files\url-block\blocklist.txt`, then either restart the service or, if running interactively, press `r` to reload without restarting.
-
-### Updating the program
-
-The service runs from the copy in `C:\Program Files\url-block\`, so a rebuild alone won't update it. Stop the service before copying, because Windows locks the file while it is running:
-
-```powershell
-Stop-Service url-block
-copy build\Release\url-block.exe "C:\Program Files\url-block\"
-Start-Service url-block
+iscc packaging\windows\url-block.iss
 ```
 
 ### Troubleshooting
 
-**A site still loads:** restart the browser, since it can keep old connections open. Then run the two checks from Step 5, and make sure "secure DNS" is off in the browser.
+**A site still loads:** restart the browser, since it can keep old connections open. Then run the checks above, and make sure "secure DNS" is off in the browser.
 
 **Connected, but no sites load:** the network may need you to sign in on a login page, or may block your upstream DNS server. Run `Stop-Service url-block` and try again. If sites load, sign in and start the service again, or choose another server with `-u`.
+
+---
+
+## Making a release
+
+Push a version tag. GitHub Actions builds and tests the Windows installer, the `.deb` and the `.tar.gz`, then attaches them to a draft release for you to review and publish:
+
+```bash
+git tag v1.0.0
+git push origin v1.0.0
+```

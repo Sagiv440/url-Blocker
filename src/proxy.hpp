@@ -20,7 +20,11 @@ public:
         : port_(port), upstream_(std::move(upstream)),
           blocklist_(std::move(bl)), stats_(std::move(st)) {}
 
-    // Blocking: runs the UDP proxy loop until stop() is called.
+    // Binds the listening socket. Call before redirecting DNS traffic, so a
+    // failure never leaves the system pointed at a proxy that isn't there.
+    bool open();
+
+    // Blocking: runs the UDP proxy loop until stop() is called. Needs open().
     void run();
     void stop() { running_ = false; }
 
@@ -30,6 +34,7 @@ private:
     std::shared_ptr<Blocklist> blocklist_;
     std::shared_ptr<Stats>     stats_;
     std::atomic<bool> running_{true};
+    socket_t sock_{};
 
     void handle(socket_t sock, const uint8_t* buf, size_t len,
                 struct sockaddr_in6& client_addr);

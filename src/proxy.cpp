@@ -26,14 +26,14 @@ static inline bool sock_invalid(socket_t s) { return s == INVALID_SOCKET; }
 static inline bool sock_invalid(socket_t s) { return s < 0; }
 #endif
 
-void DnsProxy::run()
+bool DnsProxy::open()
 {
     // Dual-stack socket: a single AF_INET6 socket with V6ONLY disabled accepts
     // both native IPv6 traffic and IPv4 traffic (as IPv4-mapped addresses), so
     // DNS queries reach us regardless of which family the OS resolver picks.
     const socket_t sock = socket(AF_INET6, SOCK_DGRAM, 0);
     if (sock_invalid(sock))
-        return;
+        return false;
 
 #ifdef __linux__
     // Mark all sockets created in this thread so our own forwarded DNS queries
@@ -59,8 +59,16 @@ void DnsProxy::run()
 #else
         closesocket(sock);
 #endif
-        return;
+        return false;
     }
+
+    sock_ = sock;
+    return true;
+}
+
+void DnsProxy::run()
+{
+    const socket_t sock = sock_;
 
     // (upstream parsing happens per-packet in handle() to keep run() minimal)
 

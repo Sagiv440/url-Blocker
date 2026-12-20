@@ -1,0 +1,12 @@
+#!/bin/sh
+set -e
+if [ "$1" = configure ] && [ -d /run/systemd/system ]; then
+    systemctl daemon-reload
+    if [ -z "$2" ]; then
+        systemctl enable url-block.service
+        systemctl restart url-block.service
+    else
+        # Upgrade: leave the service off if the user turned it off
+        systemctl try-restart url-block.service
+    fi
+fi

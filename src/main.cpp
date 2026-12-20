@@ -1,4 +1,5 @@
 #include "blocklist.hpp"
+#include "config.hpp"
 #include "proxy.hpp"
 #include "stats.hpp"
 #include "tui.hpp"
@@ -9,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <functional>
 #include <memory>
 #include <string>
 #include <thread>
@@ -19,6 +21,7 @@
 #include <windows.h>
 #include <shlobj.h>
 #include "windows_dns_guard.hpp"
+#include "windows_service.hpp"
 using TrafficGuard = WinDnsGuard;
 #else
 #include <cerrno>
@@ -27,6 +30,10 @@ using TrafficGuard = WinDnsGuard;
 #include <unistd.h>
 #include "iptables.hpp"
 using TrafficGuard = IptablesGuard;
+#endif
+
+#ifndef URLBLOCK_VERSION
+#define URLBLOCK_VERSION "dev"
 #endif
 
 // ─── Global shutdown flag (set by signal handler) ───────────────────────────
@@ -280,7 +287,13 @@ static void print_usage(const char* prog) {
         "  2. The proxy checks each query against the blocklist.\n"
         "     Blocked domains get an NXDOMAIN response; others are forwarded\n"
         "     to the upstream DNS server.\n"
-        "  3. Adapters are set back to automatic (DHCP) DNS on exit.\n";
+        "  3. Adapters are set back to automatic (DHCP) DNS on exit.\n"
+        "\n"
+        "Windows service commands:\n"
+        "  --install    Install and start the service (uses -b, -c and -u if given)\n"
+        "  --uninstall  Stop and remove the service, restoring DNS\n"
+        "  --monitor    Pause the service and show the live screen until you quit\n"
+        "  --edit       Open the blocklist in Notepad as Administrator\n";
 #else
     const char* default_port = "15353";
     const char* details =
@@ -300,17 +313,19 @@ static void print_usage(const char* prog) {
         "Options:\n"
         "  -b FILE    Blocklist file           (default: blocklist.txt)\n"
         "  -u ADDR    Upstream DNS server      (default: 8.8.8.8:53)\n"
+        "  -c FILE    Settings file; reads \"upstream = ADDR\" (-u takes priority)\n"
         "  -p PORT    Local proxy port         (default: %s)\n"
         "  -d         Daemon/service mode: no TUI (use when run unattended,\n"
         "             e.g. under systemd or a Windows service — otherwise the\n"
         "             live redraw fills stdout/journal logs pointlessly)\n"
         "  -h         Show this help\n"
+        "  --version  Show the version\n"
         "\n"
         "%s",
         prog, default_port, details);
 }
 
-int main(int argc, char* argv[]) {
+struct Options {
     std::string blocklist_path = "blocklist.txt";
     std::string upstream       = "8.8.8.8:53";
     bool daemon_mode = false;
@@ -319,19 +334,14 @@ int main(int argc, char* argv[]) {
 #else
     uint16_t port = 15353; // iptables redirects port 53 → 15353
 #endif
+};
 
-    for (int i = 1; i < argc; i++) {
-        const std::string arg = argv[i];
-        if ((arg == "-b") && i + 1 < argc) { blocklist_path = argv[++i]; }
-        else if ((arg == "-u") && i + 1 < argc) { upstream = argv[++i]; }
-        else if ((arg == "-p") && i + 1 < argc) {
-            try { port = static_cast<uint16_t>(std::stoi(argv[++i])); }
-            catch (...) { fprintf(stderr, "Invalid port\n"); return 1; }
-        }
-        else if (arg == "-d" || arg == "--daemon") { daemon_mode = true; }
-        else if (arg == "-h" || arg == "--help") { print_usage(argv[0]); return 0; }
-        else { fprintf(stderr, "Unknown option: %s\n", arg.c_str()); return 1; }
-    }
+// Runs the firewall until g_running is cleared. on_ready is called once DNS is
+// redirected and queries are being answered.
+static int run(const Options& opts, const std::function<void()>& on_ready = {}) {
+    const std::string& blocklist_path = opts.blocklist_path;
+    const std::string& upstream       = opts.upstream;
+    const uint16_t     port           = opts.port;
 
 #ifdef _WIN32
     // Initialize Winsock
@@ -357,12 +367,11 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
 #else
     // Root check
     if (geteuid() != 0) {
         fprintf(stderr, "Error: url-block requires root privileges.\n"
-                        "       Run with: sudo %s\n", argv[0]);
+                        "       Run with: sudo %s\n", "./url-block");
         return 1;
     }
 
@@ -391,13 +400,24 @@ int main(int argc, char* argv[]) {
     // Shared stats
     auto stats = std::make_shared<Stats>();
 
+    // Bind before redirecting, or a port conflict would cut off all DNS
+    DnsProxy proxy(port, upstream, blocklist, stats);
+    if (!proxy.open()) {
+        fprintf(stderr, "Error: could not listen on port %u. "
+                        "Another DNS program may be using it.\n", port);
+#ifdef _WIN32
+        WSACleanup();
+#endif
+        return 1;
+    }
+
     // Install traffic redirect rules (RAII – removed on destruction)
     TrafficGuard ipt;
     if (!ipt.setup(port)) {
 #ifdef _WIN32
         fprintf(stderr,
             "Error: failed to redirect DNS traffic.\n"
-            "       Make sure no other DNS service is using port 53.\n");
+            "       Make sure you are running as Administrator.\n");
         WSACleanup();
 #else
         fprintf(stderr,
@@ -412,28 +432,28 @@ int main(int argc, char* argv[]) {
     signal(SIGTERM, on_signal);
 
     // Launch DNS proxy on a background thread
-    DnsProxy proxy(port, upstream, blocklist, stats);
     std::thread proxy_thread([&proxy] { proxy.run(); });
+    if (on_ready) on_ready();
 
-    // Windows: adapters that connect or reset after startup need redirecting too.
-    auto last_refresh = std::chrono::steady_clock::now();
-    const auto refresh_redirect = [&] {
+    // Periodic upkeep: apply blocklist edits, and on Windows redirect adapters
+    // that connected or reset since the last check.
+    auto last_upkeep = std::chrono::steady_clock::now();
+    const auto upkeep = [&] {
+        if (std::chrono::steady_clock::now() - last_upkeep < std::chrono::seconds(3)) return;
+        if (blocklist->reload_if_changed(blocklist_path) && opts.daemon_mode)
+            fprintf(stderr, "Blocklist changed. %zu domains loaded.\n", blocklist->size());
 #ifdef _WIN32
-        const auto now = std::chrono::steady_clock::now();
-        if (now - last_refresh < std::chrono::seconds(3)) return;
         ipt.refresh();
-        last_refresh = std::chrono::steady_clock::now();
-#else
-        (void)last_refresh; // iptables rules apply to every interface
 #endif
+        last_upkeep = std::chrono::steady_clock::now();
     };
 
-    if (daemon_mode) {
+    if (opts.daemon_mode) {
         // No TUI: an unattended service/systemd redraw loop would just spam
         // stdout/journal with ANSI frames nobody reads. Idle until signaled.
         fprintf(stderr, "url-block running in daemon mode (no TUI). %zu domains loaded.\n", bl_sz);
         while (g_running) {
-            refresh_redirect();
+            upkeep();
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
         }
     } else {
@@ -462,7 +482,7 @@ int main(int argc, char* argv[]) {
                 default: break;
             }
 
-            refresh_redirect();
+            upkeep();
 
             // Redraw at ~5 Hz
             const auto now = Clock::now();
@@ -481,8 +501,7 @@ int main(int argc, char* argv[]) {
     // Graceful shutdown
     proxy.stop();
     proxy_thread.join();
-    ipt.cleanup(); // explicit: must finish before console_ctrl_handler stops blocking below
-    g_cleanup_done = true;
+    ipt.cleanup();
 
 #ifdef _WIN32
     WSACleanup();
@@ -493,4 +512,146 @@ int main(int argc, char* argv[]) {
     fprintf(stderr, "\nurl-block stopped. iptables rules removed.\n");
 #endif
     return 0;
+}
+
+// ─── Windows service and helper commands ─────────────────────────────────────
+
+#ifdef _WIN32
+static Options               g_service_opts;
+static SERVICE_STATUS_HANDLE g_service_handle = nullptr;
+
+static void report_service(DWORD state, DWORD exit_code = 0) {
+    SERVICE_STATUS st{};
+    st.dwServiceType  = SERVICE_WIN32_OWN_PROCESS;
+    st.dwCurrentState = state;
+    // Preshutdown (not shutdown) leaves enough time to restore DNS.
+    if (state == SERVICE_RUNNING)
+        st.dwControlsAccepted = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_PRESHUTDOWN;
+    if (state == SERVICE_START_PENDING || state == SERVICE_STOP_PENDING)
+        st.dwWaitHint = 30000;
+    if (exit_code != 0) {
+        st.dwWin32ExitCode           = ERROR_SERVICE_SPECIFIC_ERROR;
+        st.dwServiceSpecificExitCode = exit_code;
+    }
+    SetServiceStatus(g_service_handle, &st);
+}
+
+static DWORD WINAPI service_control(DWORD control, DWORD, void*, void*) {
+    switch (control) {
+        case SERVICE_CONTROL_STOP:
+        case SERVICE_CONTROL_PRESHUTDOWN:
+            report_service(SERVICE_STOP_PENDING);
+            g_running = false;
+            return NO_ERROR;
+        case SERVICE_CONTROL_INTERROGATE:
+            return NO_ERROR;
+        default:
+            return ERROR_CALL_NOT_IMPLEMENTED;
+    }
+}
+
+static void WINAPI service_main(DWORD, char**) {
+    g_service_handle = RegisterServiceCtrlHandlerExA(winsvc::NAME, service_control, nullptr);
+    if (!g_service_handle) return;
+    report_service(SERVICE_START_PENDING);
+
+    // A service has no console, so messages go to a log beside the blocklist.
+    const std::string log = winsvc::parent_dir(g_service_opts.blocklist_path) + "\\url-block.log";
+    if (freopen(log.c_str(), "w", stderr)) setvbuf(stderr, nullptr, _IONBF, 0);
+
+    const int rc = run(g_service_opts, [] { report_service(SERVICE_RUNNING); });
+    report_service(SERVICE_STOPPED, static_cast<DWORD>(rc));
+}
+
+static int run_service(const Options& opts) {
+    g_service_opts = opts;
+    g_service_opts.daemon_mode = true;
+    char name[] = "url-block";
+    SERVICE_TABLE_ENTRYA table[] = {{name, service_main}, {nullptr, nullptr}};
+    if (StartServiceCtrlDispatcherA(table)) return 0;
+    fprintf(stderr, "--service is only for the Windows service manager. Use --install.\n");
+    return 1;
+}
+
+static int run_console(const Options& opts) {
+    SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
+    const int rc = run(opts);
+    g_cleanup_done = true;
+    return rc;
+}
+
+// The service and the live screen can't run together, so pause the service.
+static int run_monitor(const Options& opts) {
+    winsvc::ScHandle svc = winsvc::open_service(SERVICE_START | SERVICE_STOP | SERVICE_QUERY_STATUS);
+    const bool was_running = svc && winsvc::state(svc.get()) == SERVICE_RUNNING;
+    if (was_running && !winsvc::stop(svc.get()))
+        return winsvc::fail("the service did not stop");
+
+    SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
+    const int rc = run(opts);
+    if (was_running && !StartServiceA(svc.get(), 0, nullptr))
+        winsvc::fail("could not start the service again");
+    g_cleanup_done = true; // last: closing the window ends the process after this
+    return rc;
+}
+#endif
+
+int main(int argc, char* argv[]) {
+    Options opts;
+    std::string config_path, upstream_arg, command;
+    bool blocklist_given = false;
+
+    for (int i = 1; i < argc; i++) {
+        const std::string arg = argv[i];
+        if ((arg == "-b") && i + 1 < argc) { opts.blocklist_path = argv[++i]; blocklist_given = true; }
+        else if ((arg == "-u") && i + 1 < argc) { upstream_arg = argv[++i]; }
+        else if ((arg == "-c") && i + 1 < argc) { config_path = argv[++i]; }
+        else if ((arg == "-p") && i + 1 < argc) {
+            try { opts.port = static_cast<uint16_t>(std::stoi(argv[++i])); }
+            catch (...) { fprintf(stderr, "Invalid port\n"); return 1; }
+        }
+        else if (arg == "-d" || arg == "--daemon") { opts.daemon_mode = true; }
+        else if (arg == "-h" || arg == "--help") { print_usage(argv[0]); return 0; }
+        else if (arg == "--version") { printf("url-block %s\n", URLBLOCK_VERSION); return 0; }
+#ifdef _WIN32
+        else if (arg == "--install" || arg == "--uninstall" || arg == "--service" ||
+                 arg == "--monitor" || arg == "--edit") { command = arg; }
+#endif
+        else { fprintf(stderr, "Unknown option: %s\n", arg.c_str()); return 1; }
+    }
+
+    if (!config_path.empty()) {
+        const std::string value = config_value(config_path, "upstream");
+        if (!value.empty()) opts.upstream = value;
+    }
+    if (!upstream_arg.empty()) opts.upstream = upstream_arg;
+
+#ifdef _WIN32
+    if (!command.empty() && !blocklist_given)
+        opts.blocklist_path = winsvc::parent_dir(winsvc::exe_path()) + "\\blocklist.txt";
+
+    if (command == "--service")   return run_service(opts);
+    if (command == "--uninstall") return winsvc::uninstall();
+    if (command == "--edit")
+        return winsvc::launch_elevated("notepad.exe", "\"" + winsvc::absolute_path(opts.blocklist_path) + "\"");
+    if (command == "--install") {
+        std::string cmd = "\"" + winsvc::exe_path() + "\" --service -b \"" +
+                          winsvc::absolute_path(opts.blocklist_path) + "\"";
+        if (!config_path.empty())  cmd += " -c \"" + winsvc::absolute_path(config_path) + "\"";
+        if (!upstream_arg.empty()) cmd += " -u \"" + upstream_arg + "\"";
+        return winsvc::install(cmd);
+    }
+    if (command == "--monitor") {
+        if (!IsUserAnAdmin()) {
+            std::string params;
+            for (int i = 1; i < argc; i++) params += "\"" + std::string(argv[i]) + "\" ";
+            return winsvc::launch_elevated(winsvc::exe_path(), params);
+        }
+        return run_monitor(opts);
+    }
+    return run_console(opts);
+#else
+    (void)blocklist_given;
+    return run(opts);
+#endif
 }

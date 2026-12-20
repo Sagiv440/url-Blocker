@@ -14,6 +14,19 @@ echo "example.org" >> /etc/url-block/blocklist.txt
 ./install.sh
 blocked example.org
 
+# The DNS server setting applies without a restart, and typos are ignored
+conf=/etc/url-block/url-block.conf
+sed -i 's/^upstream.*/upstream = 192.0.2.1/' "$conf" # an address that never answers
+sleep 5
+if dig +tries=1 +time=2 github.com @8.8.8.8 > /tmp/dig.txt; then echo "new DNS server not used"; exit 1; fi
+sed -i 's/^upstream.*/upstream = 1.1.1.1/' "$conf"
+sleep 8
+dig +short github.com @8.8.8.8 | grep .
+sed -i 's/^upstream.*/upstream = 1.1.1.l/' "$conf"
+sleep 5
+dig +short github.com @8.8.8.8 | grep .
+journalctl -u url-block --no-pager | grep "Ignored invalid DNS server"
+
 ./install.sh --uninstall
 test -f /etc/url-block/blocklist.txt
 if blocked doubleclick.net; then echo "still blocking after uninstall"; exit 1; fi

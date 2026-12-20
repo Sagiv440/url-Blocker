@@ -33,6 +33,7 @@ Source: "..\url-block.conf"; DestDir: "{#DataDir}"; Flags: onlyifdoesntexist uni
 
 [Icons]
 Name: "{group}\Edit blocklist"; Filename: "{app}\url-block.exe"; Parameters: "--edit -b ""{#DataDir}\blocklist.txt"" -c ""{#DataDir}\url-block.conf"""
+Name: "{group}\Edit settings"; Filename: "{app}\url-block.exe"; Parameters: "--edit-settings -b ""{#DataDir}\blocklist.txt"" -c ""{#DataDir}\url-block.conf"""
 Name: "{group}\Live monitor"; Filename: "{app}\url-block.exe"; Parameters: "--monitor -b ""{#DataDir}\blocklist.txt"" -c ""{#DataDir}\url-block.conf"""
 
 [UninstallRun]

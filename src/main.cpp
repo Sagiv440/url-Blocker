@@ -293,7 +293,8 @@ static void print_usage(const char* prog) {
         "  --install    Install and start the service (uses -b, -c and -u if given)\n"
         "  --uninstall  Stop and remove the service, restoring DNS\n"
         "  --monitor    Pause the service and show the live screen until you quit\n"
-        "  --edit       Open the blocklist in Notepad as Administrator\n";
+        "  --edit       Open the blocklist in Notepad as Administrator\n"
+        "  --edit-settings  Open the settings file (-c) in the same way\n";
 #else
     const char* default_port = "15353";
     const char* details =
@@ -328,6 +329,7 @@ static void print_usage(const char* prog) {
 struct Options {
     std::string blocklist_path = "blocklist.txt";
     std::string upstream       = "8.8.8.8:53";
+    std::string config_path;   // empty: no settings file, or -u overrides it
     bool daemon_mode = false;
 #ifdef _WIN32
     uint16_t port = 53;    // netsh points DNS to 127.0.0.1:53 — must use port 53
@@ -340,7 +342,7 @@ struct Options {
 // redirected and queries are being answered.
 static int run(const Options& opts, const std::function<void()>& on_ready = {}) {
     const std::string& blocklist_path = opts.blocklist_path;
-    const std::string& upstream       = opts.upstream;
+    std::string        upstream       = opts.upstream;
     const uint16_t     port           = opts.port;
 
 #ifdef _WIN32
@@ -397,6 +399,22 @@ static int run(const Options& opts, const std::function<void()>& on_ready = {}) 
                 blocklist_path.c_str());
     }
 
+    // Settings file: returns true if it names a different, valid DNS server
+    FileWatcher config_watcher(opts.config_path);
+    const auto load_upstream = [&](bool show_errors) {
+        const std::string value = config_value(opts.config_path, "upstream");
+        if (value.empty() || value == upstream) return false;
+        if (!valid_upstream(value)) {
+            if (show_errors)
+                fprintf(stderr, "Ignored invalid DNS server '%s' in the settings file. Using %s.\n",
+                        value.c_str(), upstream.c_str());
+            return false;
+        }
+        upstream = value;
+        return true;
+    };
+    if (!opts.config_path.empty()) load_upstream(true);
+
     // Shared stats
     auto stats = std::make_shared<Stats>();
 
@@ -435,13 +453,18 @@ static int run(const Options& opts, const std::function<void()>& on_ready = {}) 
     std::thread proxy_thread([&proxy] { proxy.run(); });
     if (on_ready) on_ready();
 
-    // Periodic upkeep: apply blocklist edits, and on Windows redirect adapters
+    // Periodic upkeep: apply blocklist and settings edits, and on Windows redirect adapters
     // that connected or reset since the last check.
     auto last_upkeep = std::chrono::steady_clock::now();
     const auto upkeep = [&] {
         if (std::chrono::steady_clock::now() - last_upkeep < std::chrono::seconds(3)) return;
         if (blocklist->reload_if_changed(blocklist_path) && opts.daemon_mode)
             fprintf(stderr, "Blocklist changed. %zu domains loaded.\n", blocklist->size());
+        // Messages would garble the live screen, which shows the server anyway
+        if (config_watcher.changed() && load_upstream(opts.daemon_mode)) {
+            proxy.set_upstream(upstream);
+            if (opts.daemon_mode) fprintf(stderr, "DNS server changed to %s.\n", upstream.c_str());
+        }
 #ifdef _WIN32
         ipt.refresh();
 #endif
@@ -615,16 +638,22 @@ int main(int argc, char* argv[]) {
         else if (arg == "--version") { printf("url-block %s\n", URLBLOCK_VERSION); return 0; }
 #ifdef _WIN32
         else if (arg == "--install" || arg == "--uninstall" || arg == "--service" ||
-                 arg == "--monitor" || arg == "--edit") { command = arg; }
+                 arg == "--monitor" || arg == "--edit" ||
+                 arg == "--edit-settings") { command = arg; }
 #endif
         else { fprintf(stderr, "Unknown option: %s\n", arg.c_str()); return 1; }
     }
 
-    if (!config_path.empty()) {
-        const std::string value = config_value(config_path, "upstream");
-        if (!value.empty()) opts.upstream = value;
+    if (!upstream_arg.empty()) {
+        if (!valid_upstream(upstream_arg)) {
+            fprintf(stderr, "Invalid DNS server: %s (expected an address like 8.8.8.8 or 8.8.8.8:53)\n",
+                    upstream_arg.c_str());
+            return 1;
+        }
+        opts.upstream = upstream_arg;
+    } else {
+        opts.config_path = config_path;
     }
-    if (!upstream_arg.empty()) opts.upstream = upstream_arg;
 
 #ifdef _WIN32
     if (!command.empty() && !blocklist_given)
@@ -634,6 +663,13 @@ int main(int argc, char* argv[]) {
     if (command == "--uninstall") return winsvc::uninstall();
     if (command == "--edit")
         return winsvc::launch_elevated("notepad.exe", "\"" + winsvc::absolute_path(opts.blocklist_path) + "\"");
+    if (command == "--edit-settings") {
+        if (config_path.empty()) {
+            fprintf(stderr, "--edit-settings needs the settings file: -c FILE\n");
+            return 1;
+        }
+        return winsvc::launch_elevated("notepad.exe", "\"" + winsvc::absolute_path(config_path) + "\"");
+    }
     if (command == "--install") {
         std::string cmd = "\"" + winsvc::exe_path() + "\" --service -b \"" +
                           winsvc::absolute_path(opts.blocklist_path) + "\"";

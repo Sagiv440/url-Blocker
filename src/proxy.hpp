@@ -2,6 +2,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 #include "blocklist.hpp"
@@ -31,8 +32,15 @@ public:
     void run();
     void stop() { running_ = false; }
 
+    // Changes the DNS server that lookups are forwarded to; safe while running.
+    void set_upstream(const std::string& upstream) {
+        std::lock_guard lock(upstream_mutex_);
+        upstream_ = upstream;
+    }
+
 private:
     uint16_t port_;
+    std::mutex  upstream_mutex_;
     std::string upstream_;
     std::shared_ptr<Blocklist> blocklist_;
     std::shared_ptr<Stats>     stats_;

@@ -122,6 +122,17 @@ jobs:
           Start-Sleep 6
           Clear-DnsClientCache
           if (-not (Test-Blocked example.org)) { throw 'blocklist edit was not applied' }
+          $conf = "$env:ProgramData\url-block\url-block.conf"
+          foreach ($server in '1.1.1.1', '1.1.1.l') { # a valid address, then a typo
+            (Get-Content $conf) -replace '^upstream.*', "upstream = $server" | Set-Content $conf
+            Start-Sleep 6
+            Clear-DnsClientCache
+            Resolve-DnsName github.com -Type A -DnsOnly | Out-Null
+          }
+          $log = Get-Content "$env:ProgramData\url-block\url-block.log" -Raw
+          if ($log -notmatch 'DNS server changed to 1\.1\.1\.1') { throw 'DNS server change was not applied' }
+          if ($log -notmatch 'Ignored invalid DNS server') { throw 'invalid DNS server was not reported' }
+          if (-not (Test-Path "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\url-block\Edit settings.lnk")) { throw 'Edit settings shortcut is missing' }
           Start-Process "$env:ProgramFiles\url-block\unins000.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait
           Start-Sleep 5
           if (Get-Service url-block -ErrorAction SilentlyContinue) { throw 'service was not removed' }

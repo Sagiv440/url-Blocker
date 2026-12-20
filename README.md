@@ -34,6 +34,7 @@ Run `url-block-setup.exe`. The installer isn't signed, so Windows may show "Wind
 The Start menu then has:
 
 - **Edit blocklist**: opens the list in Notepad. Changes apply a few seconds after you save.
+- **Edit settings**: lets you [change the DNS server](#change-the-dns-server).
 - **Live monitor**: shows lookups as they happen. Press `q` to close it.
 
 To remove url-block, use **Settings → Apps**. This sets DNS back to automatic. Your blocklist and settings stay in `C:\ProgramData\url-block`.
@@ -80,7 +81,29 @@ Restart your browser, since it can keep old connections open. Then try a site fr
 | Blocklist | `C:\ProgramData\url-block\blocklist.txt` | `/etc/url-block/blocklist.txt` |
 | Settings | `C:\ProgramData\url-block\url-block.conf` | `/etc/url-block/url-block.conf` |
 
-Blocklist changes apply by themselves. The settings file holds the upstream DNS server; after changing it, restart the service (`Restart-Service url-block` in an Administrator PowerShell, or `sudo systemctl restart url-block`).
+Changes to either file apply a few seconds after you save. No restart is needed.
+
+### Change the DNS server
+
+Sites you haven't blocked are looked up by a DNS server on the internet. The default is Google's, and you can use any other. Some also block malware or adult sites for you:
+
+| Address | Service |
+|---|---|
+| `8.8.8.8` | Google (default) |
+| `1.1.1.1` | Cloudflare |
+| `1.1.1.3` | Cloudflare, also blocks malware and adult sites |
+| `9.9.9.9` | Quad9, also blocks malware |
+
+1. Open the settings file:
+   - **Windows:** Start menu → **Edit settings**, and click **Yes** when asked for permission.
+   - **Linux:** `sudo nano /etc/url-block/url-block.conf`
+2. Change the address on the `upstream` line, for example:
+   ```
+   upstream = 1.1.1.3
+   ```
+3. Save the file.
+
+Use an IPv4 address like the ones above. If it isn't valid, url-block ignores it, keeps using the previous server, and writes a message to its log (`C:\ProgramData\url-block\url-block.log`, or `journalctl -u url-block` on Linux). It can't tell if a valid address belongs to a working DNS server, so if sites stop loading after a change, check the address first.
 
 ---
 
@@ -139,7 +162,7 @@ sudo ./build/url-block -b blocklist.txt -u 8.8.8.8:53 -p 15353
 |------|---------|-------------|
 | `-b FILE` | `blocklist.txt` | Path to blocklist file |
 | `-u ADDR` | `8.8.8.8:53` | Upstream DNS server |
-| `-c FILE` | | Settings file; reads `upstream = ADDR` (`-u` takes priority) |
+| `-c FILE` | | Settings file; reads `upstream = ADDR` and picks up changes. Ignored if `-u` is given |
 | `-p PORT` | `15353` (Windows: `53`) | Local proxy port |
 | `-d` | off | Run without the TUI, for background services |
 | `-h` | | Show help |
@@ -273,6 +296,7 @@ copy blocklist.txt "C:\Program Files\url-block\"
 | `--uninstall` | Stop and remove the service, and restore DNS |
 | `--monitor` | Pause the service and show the live TUI until you press `q` |
 | `--edit` | Open the blocklist in Notepad as Administrator |
+| `--edit-settings` | Open the settings file given with `-c` in the same way |
 
 Without `-b`, these use `blocklist.txt` next to the program. If url-block was set up with NSSM before, `--install` converts that service. Pass your old options again, because NSSM's are not carried over.
 
@@ -298,7 +322,7 @@ iscc packaging\windows\url-block.iss
 
 **A site still loads:** restart the browser, since it can keep old connections open. Then run the checks above, and make sure "secure DNS" is off in the browser.
 
-**Connected, but no sites load:** the network may need you to sign in on a login page, or may block your upstream DNS server. Run `Stop-Service url-block` and try again. If sites load, sign in and start the service again, or choose another server with `-u`.
+**Connected, but no sites load:** the network may need you to sign in on a login page, or may block your upstream DNS server. Run `Stop-Service url-block` and try again. If sites load, sign in and start the service again, or [choose another DNS server](#change-the-dns-server).
 
 ---
 
@@ -307,6 +331,6 @@ iscc packaging\windows\url-block.iss
 Push a version tag. GitHub Actions builds and tests the Windows installer, the `.deb` and the `.tar.gz`, then attaches them to a draft release for you to review and publish:
 
 ```bash
-git tag v1.1.0
-git push origin v1.1.0
+git tag v1.2.0
+git push origin v1.2.0
 ```

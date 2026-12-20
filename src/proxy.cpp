@@ -161,20 +161,23 @@ void DnsProxy::handle(socket_t sock, const uint8_t *data, size_t len,
 {
     const std::string client_ip = format_client_ip(client);
 
-    // Parse upstream once (already done in run(), but reuse here via members)
-    std::string up_host = upstream_;
+    std::string up_host;
+    {
+        std::lock_guard lock(upstream_mutex_);
+        up_host = upstream_;
+    }
     uint16_t up_port = 53;
-    const auto colon = upstream_.rfind(':');
+    const auto colon = up_host.rfind(':');
     if (colon != std::string::npos)
     {
-        up_host = upstream_.substr(0, colon);
         try
         {
-            up_port = static_cast<uint16_t>(std::stoi(upstream_.substr(colon + 1)));
+            up_port = static_cast<uint16_t>(std::stoi(up_host.substr(colon + 1)));
         }
         catch (...)
         {
         }
+        up_host.resize(colon);
     }
 
     const auto query = dns_parse_query(data, len);

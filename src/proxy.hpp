@@ -3,13 +3,16 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 #include "blocklist.hpp"
 #include "stats.hpp"
 
 #ifdef _WIN32
 #include <winsock2.h>
+#include <ws2tcpip.h>
 using socket_t = SOCKET;
 #else
+#include <netinet/in.h>
 using socket_t = int;
 #endif
 
@@ -20,7 +23,7 @@ public:
         : port_(port), upstream_(std::move(upstream)),
           blocklist_(std::move(bl)), stats_(std::move(st)) {}
 
-    // Binds the listening socket. Call before redirecting DNS traffic, so a
+    // Binds the listening socket(s). Call before redirecting DNS traffic, so a
     // failure never leaves the system pointed at a proxy that isn't there.
     bool open();
 
@@ -34,7 +37,9 @@ private:
     std::shared_ptr<Blocklist> blocklist_;
     std::shared_ptr<Stats>     stats_;
     std::atomic<bool> running_{true};
-    socket_t sock_{};
+    std::vector<socket_t> socks_;
+
+    bool listen_on(const struct in6_addr& address);
 
     void handle(socket_t sock, const uint8_t* buf, size_t len,
                 struct sockaddr_in6& client_addr);

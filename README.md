@@ -307,6 +307,6 @@ iscc packaging\windows\url-block.iss
 Push a version tag. GitHub Actions builds and tests the Windows installer, the `.deb` and the `.tar.gz`, then attaches them to a draft release for you to review and publish:
 
 ```bash
-git tag v1.0.0
-git push origin v1.0.0
+git tag v1.1.0
+git push origin v1.1.0
 ```

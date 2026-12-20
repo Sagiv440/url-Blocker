@@ -26,18 +26,47 @@ static inline bool sock_invalid(socket_t s) { return s == INVALID_SOCKET; }
 static inline bool sock_invalid(socket_t s) { return s < 0; }
 #endif
 
+static void close_socket(socket_t s)
+{
+#ifdef _WIN32
+    closesocket(s);
+#else
+    close(s);
+#endif
+}
+
 bool DnsProxy::open()
 {
-    // Dual-stack socket: a single AF_INET6 socket with V6ONLY disabled accepts
-    // both native IPv6 traffic and IPv4 traffic (as IPv4-mapped addresses), so
-    // DNS queries reach us regardless of which family the OS resolver picks.
+#ifdef _WIN32
+    // Dual-stack: one socket for both 127.0.0.1 and ::1.
+    return listen_on(in6addr_any);
+#else
+    // iptables redirects queries to 127.0.0.1 or ::1. Bind those exact addresses:
+    // replies from a wildcard socket can leave from another local address, which
+    // the NAT doesn't recognise, so the program that asked never gets an answer.
+    // (It also keeps other machines from using us as their DNS server.)
+    struct in6_addr v4_loopback{}; // ::ffff:127.0.0.1
+    v4_loopback.s6_addr[10] = 0xFF;
+    v4_loopback.s6_addr[11] = 0xFF;
+    v4_loopback.s6_addr[12] = 127;
+    v4_loopback.s6_addr[15] = 1;
+    if (!listen_on(v4_loopback))
+        return false;
+    listen_on(in6addr_loopback); // optional: IPv6 may be turned off
+    return true;
+#endif
+}
+
+// IPv4 addresses are given in IPv4-mapped form (::ffff:a.b.c.d).
+bool DnsProxy::listen_on(const struct in6_addr &address)
+{
     const socket_t sock = socket(AF_INET6, SOCK_DGRAM, 0);
     if (sock_invalid(sock))
         return false;
 
 #ifdef __linux__
-    // Mark all sockets created in this thread so our own forwarded DNS queries
-    // are NOT intercepted again by the iptables REDIRECT rule (mark=42 → ACCEPT).
+    // Mark our sockets so our own forwarded DNS queries are NOT intercepted
+    // again by the iptables REDIRECT rule (mark=42 → ACCEPT).
     const int mark = 42;
     setsockopt(sock, SOL_SOCKET, SO_MARK, &mark, sizeof(mark));
 #endif
@@ -49,27 +78,21 @@ bool DnsProxy::open()
 
     struct sockaddr_in6 addr{};
     addr.sin6_family = AF_INET6;
-    addr.sin6_addr = in6addr_any;
+    addr.sin6_addr = address;
     addr.sin6_port = htons(port_);
 
     if (bind(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) < 0)
     {
-#ifdef __linux__
-        close(sock);
-#else
-        closesocket(sock);
-#endif
+        close_socket(sock);
         return false;
     }
 
-    sock_ = sock;
+    socks_.push_back(sock);
     return true;
 }
 
 void DnsProxy::run()
 {
-    const socket_t sock = sock_;
-
     // (upstream parsing happens per-packet in handle() to keep run() minimal)
 
     uint8_t buf[4096];
@@ -78,35 +101,40 @@ void DnsProxy::run()
     {
         fd_set fds;
         FD_ZERO(&fds);
-        FD_SET(sock, &fds);
+        socket_t max_sock = 0;
+        for (const socket_t sock : socks_)
+        {
+            FD_SET(sock, &fds);
+            if (sock > max_sock)
+                max_sock = sock;
+        }
         timeval tv{0, 100'000}; // 100 ms poll interval
 
-        if (select(sock + 1, &fds, nullptr, nullptr, &tv) <= 0)
+        // The first argument is ignored on Windows
+        if (select(static_cast<int>(max_sock) + 1, &fds, nullptr, nullptr, &tv) <= 0)
             continue;
 
-        struct sockaddr_in6 client{};
-        socklen_t cl_len = sizeof(client);
+        for (const socket_t sock : socks_)
+        {
+            if (!FD_ISSET(sock, &fds))
+                continue;
 
-#ifdef __linux__
-        ssize_t n;
-#else
-        int n;
-#endif
+            struct sockaddr_in6 client{};
+            socklen_t cl_len = sizeof(client);
+            const auto n = recvfrom(sock, (char *)buf, sizeof(buf), 0, reinterpret_cast<sockaddr *>(&client), &cl_len);
+            if (n <= 0)
+                continue;
 
-        n = recvfrom(sock, (char *)buf, sizeof(buf), 0, reinterpret_cast<sockaddr *>(&client), &cl_len);
-        if (n <= 0)
-            continue;
-
-        handle(sock, buf, static_cast<size_t>(n), client);
-        // Note: handle() is called synchronously. For a single workstation
-        // the query rate is low enough that this is fine. Each forward() call
-        // has a 3-second timeout so worst case latency is bounded.
+            handle(sock, buf, static_cast<size_t>(n), client);
+            // Note: handle() is called synchronously. For a single workstation
+            // the query rate is low enough that this is fine. Each forward() call
+            // has a 3-second timeout so worst case latency is bounded.
+        }
     }
-#ifdef __linux__
-    close(sock);
-#elif _WIN32
-    closesocket(sock);
-#endif
+
+    for (const socket_t sock : socks_)
+        close_socket(sock);
+    socks_.clear();
 }
 
 // IPv4 traffic on a dual-stack socket arrives as an IPv4-mapped IPv6 address
